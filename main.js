@@ -31,6 +31,7 @@ function readConfig() {
         version: 1,
         settings: { ...DEFAULT_SETTINGS, ...(cfg.settings || {}) },
         active: cfg.active || {},
+        links: cfg.links || {},
       };
     }
   } catch { /* 配置损坏则按旧配置重建 */ }
@@ -44,7 +45,7 @@ function readConfig() {
       for (const [game, uid] of Object.entries(old.active || {})) if (uid) active[game] = uid;
     } catch { /* 旧文件不存在或损坏 */ }
   }
-  const cfg = { version: 1, settings: { ...DEFAULT_SETTINGS, ...settings }, active };
+  const cfg = { version: 1, settings: { ...DEFAULT_SETTINGS, ...settings }, active, links: {} };
   writeConfig(cfg);
   for (const name of LEGACY_CONFIGS) {
     try { fs.unlinkSync(path.join(configDir(), name)); } catch { /* 已不存在 */ }
@@ -58,6 +59,7 @@ function writeConfig(cfg) {
     version: 1,
     settings: cfg.settings || DEFAULT_SETTINGS,
     active: cfg.active || {},
+    links: cfg.links || {},
   }, null, 2);
   let prev = '';
   try { prev = fs.readFileSync(configFile(), 'utf8'); } catch { /* 首次写入 */ }
@@ -68,6 +70,40 @@ function writeConfig(cfg) {
       for (const win of BrowserWindow.getAllWindows()) win.webContents.send('config:updated');
     } catch { /* 窗口尚未创建 */ }
   }
+}
+
+// ---------- 按账号保存的抽卡链接 ----------
+// 每次成功拉取后把所用链接按 uid 存入 app.config.json（links[game][uid]）；
+// 默认更新读游戏缓存最后的链接（按游戏内最后打开的账号更新），失效回退该账号保存链接；
+// 切换账号后（prefer='saved'）只用该账号自己保存的链接，避免被缓存带去别的账号
+function savedLink(game, uid) {
+  if (!uid) return '';
+  try { return readConfig().links?.[game]?.[String(uid)]?.url || ''; } catch { return ''; }
+}
+function rememberLink(game, uid, url) {
+  if (!uid || !url) return;
+  try {
+    const cfg = readConfig();
+    const links = { ...(cfg.links || {}) };
+    const per = { ...(links[game] || {}) };
+    per[String(uid)] = { url, savedAt: Date.now() };
+    links[game] = per;
+    cfg.links = links;
+    writeConfig(cfg);
+  } catch { /* 忽略写入失败 */ }
+}
+function forgetLinks(game, uid) {
+  try {
+    const cfg = readConfig();
+    const key = String(uid);
+    if (!cfg.links?.[game]?.[key]) return;
+    const links = { ...cfg.links };
+    const per = { ...links[game] };
+    delete per[key];
+    links[game] = per;
+    cfg.links = links;
+    writeConfig(cfg);
+  } catch { /* 忽略写入失败 */ }
 }
 
 // ---------- 游戏日志目录（可在设置中自定义） ----------
@@ -248,11 +284,15 @@ ipcMain.handle('store:removeAccount', (e, game, uid) => {
   try {
     if (!GAMES[game] || !isSafeUid(uid)) return false;
     fs.rmSync(path.join(dataDir(), game, `${uid}.json`), { force: true });
+    forgetLinks(game, uid);
     return true;
   } catch {
     return false;
   }
 });
+
+// 查询账号是否有保存链接（渲染进程切换账号后据此决定是否触发 saved 更新）
+ipcMain.handle('link:get', (e, game, uid) => savedLink(game, uid));
 
 // ---------- 应用设置 ----------
 ipcMain.handle('settings:save', (e, patch) => {
@@ -473,10 +513,27 @@ ipcMain.handle('genshin:openCacheDir', () => {
 });
 
 // knownLatest: { [uid]: [已存记录id...] }，遇到任意已存 id 即停止翻页（增量更新）
-ipcMain.handle('genshin:fetch', async (e, knownLatest, link) => {
+// uid: 当前选中账号；默认读游戏缓存最后链接，prefer='saved'（切换账号后）只用该账号保存链接
+ipcMain.handle('genshin:fetch', (e, knownLatest, link, uid, prefer) => genshinFetch(e, knownLatest, link, uid, prefer, true));
+
+async function genshinFetch(e, knownLatest, link, uid, prefer, allowFallback) {
   const ctrl = beginOnlineFetch('genshin');
-  const found = link ? { url: link } : readGenshinUrl();
+  const saved = link ? '' : savedLink('genshin', uid);
+  let found;
+  if (link) found = { url: link, from: 'link' };
+  else if (prefer === 'saved') {
+    if (!saved) return { error: '该账号暂无保存链接', skip: true };
+    found = { url: saved, from: 'saved' };
+  } else {
+    const c = readGenshinUrl();
+    found = !c.error ? { url: c.url, from: 'cache' } : saved ? { url: saved, from: 'saved' } : c;
+  }
   if (found.error) return { error: found.error };
+  const authExpired = () => {
+    // 缓存链接失效：回退该账号保存链接重试一次
+    if (allowFallback && found.from === 'cache' && saved) return genshinFetch(e, knownLatest, saved, uid, prefer, false);
+    return { error: 'authkey 已过期，请重新在游戏内打开「历史记录」后再试' };
+  };
 
   let url;
   try { url = new URL(fixAuthkey(found.url)); } catch { return { error: '链接格式不正确' }; }
@@ -504,7 +561,7 @@ ipcMain.handle('genshin:fetch', async (e, knownLatest, link) => {
       } catch (err) {
         return { error: ctrl.signal.aborted ? '已被新的更新请求替代' : `获取失败：${err.message}` };
       }
-      if (json.authTimeout) return { error: 'authkey 已过期，请重新在游戏内打开「历史记录」后再试' };
+      if (json.authTimeout) return authExpired();
 
       const list = json.data?.list || [];
       if (!list.length) break;
@@ -530,8 +587,10 @@ ipcMain.handle('genshin:fetch', async (e, knownLatest, link) => {
     }
   }
 
+  // 拉取成功：按账号保存本次所用链接，下次更新优先使用
+  for (const u of byUid.keys()) rememberLink('genshin', u, found.url);
   return { ok: true, uids: [...byUid.entries()].map(([uid, list]) => ({ uid, list })) };
-});
+}
 
 // ==================== 崩坏：星穹铁道 ====================
 
@@ -589,10 +648,27 @@ ipcMain.handle('hsr:openCacheDir', () => {
 // 21/22 = 联动跃迁，使用独立接口 getLdGachaLog
 const HSR_TYPES = GAMES.hsr.fetchTypes;
 
-ipcMain.handle('hsr:fetch', async (e, knownLatest, link) => {
+// uid: 当前选中账号；默认读游戏缓存最后链接，prefer='saved'（切换账号后）只用该账号保存链接
+ipcMain.handle('hsr:fetch', (e, knownLatest, link, uid, prefer) => hsrFetch(e, knownLatest, link, uid, prefer, true));
+
+async function hsrFetch(e, knownLatest, link, uid, prefer, allowFallback) {
   const ctrl = beginOnlineFetch('hsr');
-  const found = link ? { url: link } : readHsrUrl();
+  const saved = link ? '' : savedLink('hsr', uid);
+  let found;
+  if (link) found = { url: link, from: 'link' };
+  else if (prefer === 'saved') {
+    if (!saved) return { error: '该账号暂无保存链接', skip: true };
+    found = { url: saved, from: 'saved' };
+  } else {
+    const c = readHsrUrl();
+    found = !c.error ? { url: c.url, from: 'cache' } : saved ? { url: saved, from: 'saved' } : c;
+  }
   if (found.error) return { error: found.error };
+  const authExpired = () => {
+    // 缓存链接失效：回退该账号保存链接重试一次
+    if (allowFallback && found.from === 'cache' && saved) return hsrFetch(e, knownLatest, saved, uid, prefer, false);
+    return { error: 'authkey 已过期，请重新在游戏内打开「跃迁记录」后再试' };
+  };
 
   let url;
   try { url = new URL(fixAuthkey(found.url)); } catch { return { error: '链接格式不正确' }; }
@@ -610,7 +686,7 @@ ipcMain.handle('hsr:fetch', async (e, knownLatest, link) => {
   } catch (err) {
     return { error: ctrl.signal.aborted ? '已被新的更新请求替代' : `链接校验失败：${err.message}` };
   }
-  if (test.authTimeout) return { error: 'authkey 已过期，请重新在游戏内打开「跃迁记录」后再试' };
+  if (test.authTimeout) return authExpired();
   if (test.error) return { error: test.error };
 
   const byUid = new Map();
@@ -631,7 +707,7 @@ ipcMain.handle('hsr:fetch', async (e, knownLatest, link) => {
       } catch (err) {
         return { error: ctrl.signal.aborted ? '已被新的更新请求替代' : `获取失败：${err.message}` };
       }
-      if (json.authTimeout) return { error: 'authkey 已过期，请重新在游戏内打开「跃迁记录」后再试' };
+      if (json.authTimeout) return authExpired();
 
       const list = json.data?.list || [];
       if (!list.length) break;
@@ -657,8 +733,10 @@ ipcMain.handle('hsr:fetch', async (e, knownLatest, link) => {
     }
   }
 
+  // 拉取成功：按账号保存本次所用链接，下次更新优先使用
+  for (const u of byUid.keys()) rememberLink('hsr', u, found.url);
   return { ok: true, uids: [...byUid.entries()].map(([uid, list]) => ({ uid, list })) };
-});
+}
 
 // ==================== 绝区零 ====================
 
@@ -746,10 +824,27 @@ async function fetchPageZzz(api, retryCount = 5, signal) {
   }
 }
 
-ipcMain.handle('zzz:fetch', async (e, knownLatest, link) => {
+// uid: 当前选中账号；默认读游戏缓存最后链接，prefer='saved'（切换账号后）只用该账号保存链接
+ipcMain.handle('zzz:fetch', (e, knownLatest, link, uid, prefer) => zzzFetch(e, knownLatest, link, uid, prefer, true));
+
+async function zzzFetch(e, knownLatest, link, uid, prefer, allowFallback) {
   const ctrl = beginOnlineFetch('zzz');
-  const found = link ? { url: link } : readZzzUrl();
+  const saved = link ? '' : savedLink('zzz', uid);
+  let found;
+  if (link) found = { url: link, from: 'link' };
+  else if (prefer === 'saved') {
+    if (!saved) return { error: '该账号暂无保存链接', skip: true };
+    found = { url: saved, from: 'saved' };
+  } else {
+    const c = readZzzUrl();
+    found = !c.error ? { url: c.url, from: 'cache' } : saved ? { url: saved, from: 'saved' } : c;
+  }
   if (found.error) return { error: found.error };
+  const authExpired = () => {
+    // 缓存链接失效：回退该账号保存链接重试一次
+    if (allowFallback && found.from === 'cache' && saved) return zzzFetch(e, knownLatest, saved, uid, prefer, false);
+    return { error: 'authkey 已过期，请重新在游戏内打开「调频记录」后再试' };
+  };
 
   let url;
   try { url = new URL(fixAuthkey(found.url)); } catch { return { error: '链接格式不正确' }; }
@@ -777,7 +872,7 @@ ipcMain.handle('zzz:fetch', async (e, knownLatest, link) => {
       } catch (err) {
         return { error: ctrl.signal.aborted ? '已被新的更新请求替代' : `获取失败：${err.message}` };
       }
-      if (json.authTimeout) return { error: 'authkey 已过期，请重新在游戏内打开「调频记录」后再试' };
+      if (json.authTimeout) return authExpired();
       if (json.invalid) break; // 该频段类型不存在，跳过
 
       const list = json.data?.list || [];
@@ -804,8 +899,10 @@ ipcMain.handle('zzz:fetch', async (e, knownLatest, link) => {
     }
   }
 
+  // 拉取成功：按账号保存本次所用链接，下次更新优先使用
+  for (const u of byUid.keys()) rememberLink('zzz', u, found.url);
   return { ok: true, uids: [...byUid.entries()].map(([uid, list]) => ({ uid, list })) };
-});
+}
 
 // ==================== 鸣潮 ====================
 // 机制与其他游戏不同：链接在游戏日志 Client.log（异或加密）中；API 为 POST 查询，
@@ -1021,11 +1118,23 @@ function wuwaTimeToStr(t) {
   return String(t || '');
 }
 
-ipcMain.handle('wuwa:fetch', async (ev, knownKeys, link, allowScan) => {
+// uid: 当前选中账号；默认读游戏日志最后链接，prefer='saved'（切换账号后）只用该账号保存链接
+ipcMain.handle('wuwa:fetch', (ev, knownKeys, link, allowScan, uid, prefer) => wuwaFetch(ev, knownKeys, link, allowScan, uid, prefer, true));
+
+async function wuwaFetch(ev, knownKeys, link, allowScan, uid, prefer, allowFallback) {
   const ctrl = beginOnlineFetch('wuwa');
   const send = (p) => { if (!ev.sender.isDestroyed()) ev.sender.send('wuwa:progress', p); };
   try {
-    const found = link ? { url: link } : await readWuwaUrl(allowScan !== false, send);
+    const saved = link ? '' : savedLink('wuwa', uid);
+    let found;
+    if (link) found = { url: link, from: 'link' };
+    else if (prefer === 'saved') {
+      if (!saved) return { error: '该账号暂无保存链接', skip: true };
+      found = { url: saved, from: 'saved' };
+    } else {
+      const c = await readWuwaUrl(allowScan !== false, send);
+      found = !c.error ? { url: c.url, from: 'cache' } : saved ? { url: saved, from: 'saved' } : c;
+    }
     if (found.error) return { error: found.error };
     const qIdx = found.url.indexOf('?', found.url.indexOf('#'));
     if (qIdx < 0) return { error: '链接格式不正确' };
@@ -1078,7 +1187,11 @@ ipcMain.handle('wuwa:fetch', async (ev, knownKeys, link, allowScan) => {
       send({ label, page: 1, total: fresh.length });
       await sleep(200);
     }
-    if (!anySuccess) return { error: `未能获取到数据，链接可能已过期（约 24 小时有效），请重新获取${lastErr ? `（${lastErr}）` : ''}` };
+    if (!anySuccess) {
+      // 缓存链接失效：回退该账号保存链接重试一次
+      if (allowFallback && found.from === 'cache' && saved) return wuwaFetch(ev, knownKeys, saved, allowScan, uid, prefer, false);
+      return { error: `未能获取到数据，链接可能已过期（约 24 小时有效），请重新获取${lastErr ? `（${lastErr}）` : ''}` };
+    }
     if (!list.length) return { error: '链接有效但没有唤取记录' };
 
     // 接口记录无官方 id：按 时间→名称→池→类型→星级 升序（多级排序保证同秒记录顺序稳定），
@@ -1102,12 +1215,13 @@ ipcMain.handle('wuwa:fetch', async (ev, knownKeys, link, allowScan) => {
       it.id = `${key}|${seq}`;
     });
 
+    rememberLink('wuwa', playerId, found.url);
     send({ label: '完成', page: 1, total: fresh.length });
     return { ok: true, uids: fresh.length ? [{ uid: playerId, list: fresh }] : [] };
   } catch (e) {
     return { error: '读取失败：' + e.message };
   }
-});
+}
 
 // 工作表名/卡池列值 → cardPoolType（兼容上游中文名与数字码）
 const WUWA_NAME_TO_TYPE = GAMES.wuwa.nameToType;

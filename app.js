@@ -1705,6 +1705,8 @@ $('#accountList').addEventListener('click', async (e) => {
     renderAccounts();
     if (game === 'hsr') renderHsrTeam();
     toast(`已切换到账号 ${uid}`);
+    // 切换账号后按该账号最后保存的链接更新一次（无保存链接则跳过，不读缓存避免带去别的账号）
+    if (await api.savedLink?.(game, uid)) fetchOnline(game, undefined, undefined, undefined, 'auto', 'saved');
   } else if (del) {
     const [game, uid] = del.dataset.del.split(':');
     // 更新进行中删除会被本次更新的合并结果重新写回，等更新结束再删
@@ -1930,13 +1932,13 @@ function knownWuwaKeys() {
   return map;
 }
 
-// 在线获取（读取游戏缓存链接，增量拉取；link 为空时自动读取缓存）
+// 在线获取（增量拉取；link 为空时默认读游戏缓存最后链接，prefer='saved'（切换账号后）只用当前账号保存的链接）
 const FETCH_API = {
-  genshin: { call: (k, link) => api.fetchGenshin(k, link), on: (cb) => api.onFetchProgress(cb) },
-  hsr: { call: (k, link) => api.fetchHsr(k, link), on: (cb) => api.onHsrProgress(cb) },
-  zzz: { call: (k, link) => api.fetchZzz(k, link), on: (cb) => api.onZzzProgress(cb) },
+  genshin: { call: (k, link, priority, prefer) => api.fetchGenshin(k, link, activeOf('genshin')?.uid || '', prefer), on: (cb) => api.onFetchProgress(cb) },
+  hsr: { call: (k, link, priority, prefer) => api.fetchHsr(k, link, activeOf('hsr')?.uid || '', prefer), on: (cb) => api.onHsrProgress(cb) },
+  zzz: { call: (k, link, priority, prefer) => api.fetchZzz(k, link, activeOf('zzz')?.uid || '', prefer), on: (cb) => api.onZzzProgress(cb) },
   // 鸣潮无官方 id，传已有记录指纹做增量；其余游戏传 knownIdSet（已存 id 集合）做增量
-  wuwa: { call: (k, link, priority) => api.fetchWuwa(knownWuwaKeys(), link, priority !== 'auto'), on: (cb) => api.onWuwaProgress(cb) },
+  wuwa: { call: (k, link, priority, prefer) => api.fetchWuwa(knownWuwaKeys(), link, priority !== 'auto', activeOf('wuwa')?.uid || '', prefer), on: (cb) => api.onWuwaProgress(cb) },
 };
 // 更新优先级：链接 > 手动 > 自动；更高优先级会强制打断正在进行的低优先级更新
 const FETCH_PRIORITY = { auto: 1, manual: 2, link: 3 };
@@ -1945,7 +1947,7 @@ const FETCH_DATA_TIMEOUT = 3000;
 const FETCH_TIMEOUT = Symbol('fetchTimeout');
 const activeFetch = {}; // game -> { rank, superseded, off }
 
-async function fetchOnline(game, link, onProgress, onStage, priority = 'auto') {
+async function fetchOnline(game, link, onProgress, onStage, priority = 'auto', prefer = 'cache') {
   const rank = FETCH_PRIORITY[priority] || FETCH_PRIORITY.auto;
   const prev = activeFetch[game];
   if (prev && prev.rank >= rank) return { ok: false, error: '该游戏正在更新' };
@@ -1971,7 +1973,7 @@ async function fetchOnline(game, link, onProgress, onStage, priority = 'auto') {
   const btn = $('[data-act="update"]', view);
   const hint = $('[data-role="abHint"]', view);
   if (btn) btn.disabled = priority !== 'auto'; // 自动更新期间保留手动按钮，便于手动优先打断
-  if (hint) hint.textContent = link ? '正在通过链接读取…' : '正在读取游戏缓存…';
+  if (hint) hint.textContent = link ? '正在通过链接读取…' : prefer === 'saved' ? '正在读取账号保存的链接…' : '正在读取游戏缓存…';
   let timeoutId = null, timedOut = false, armTimeout = () => {};
   // 3 秒无数据判定超时；主进程查找目录期间暂停计时，查找结束后重新计时
   const timeoutPromise = new Promise((resolve) => {
@@ -2015,7 +2017,7 @@ async function fetchOnline(game, link, onProgress, onStage, priority = 'auto') {
     if (onProgress) onProgress(p);
   });
   try {
-    const res = await Promise.race([fetchApi.call(knownIdSet(game), link, priority), timeoutPromise]);
+    const res = await Promise.race([fetchApi.call(knownIdSet(game), link, priority, prefer), timeoutPromise]);
     if (res === FETCH_TIMEOUT) {
       req.off?.();
       // 已被打断的旧请求即使计时器后触发，也不能改动新请求的按钮、提示与更新状态
@@ -2343,6 +2345,8 @@ $('#acctSelectMask').addEventListener('click', async (e) => {
   renderOverview();
   // 切换崩铁账号后同步刷新配队页
   if (game === 'hsr') renderHsrTeam();
+  // 切换账号后按该账号最后保存的链接更新一次（无保存链接则跳过）
+  if (await api.savedLink?.(game, uid)) fetchOnline(game, undefined, undefined, undefined, 'auto', 'saved');
 });
 
 // ---------- 操作按钮 ----------
