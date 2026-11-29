@@ -166,6 +166,49 @@ function renderMarkdown(src) {
   return out;
 }
 
+// ---------- 更新公告：按版本分块，可切换查看 ----------
+let noteSections = [];
+let noteSelect = null;
+
+function showUpdateNotes(notes) {
+  const notesEl = $('#updateNotes');
+  const tabsEl = $('#updateVerTabs');
+  noteSections = [];
+  noteSelect = null;
+  if (tabsEl) { tabsEl.hidden = true; tabsEl.innerHTML = ''; }
+  if (!notes || !notesEl) { if (notesEl) notesEl.hidden = true; return; }
+  // 按顶层「# vX.Y.Z 更新公告」标题拆分；「## 小节」保留在正文内
+  const parts = String(notes).split(/^(?=# )/m).filter((s) => /^# /.test(s));
+  if (parts.length > 1) {
+    noteSections = parts.map((s) => {
+      const nl = s.indexOf('\n');
+      const head = nl < 0 ? s : s.slice(0, nl);
+      const title = (head.match(/v?\d+(?:\.\d+)+/) || [head.replace(/^#\s*/, '')])[0];
+      const body = nl < 0 ? '' : s.slice(nl + 1).replace(/^\s*---\s*$/gm, '').trim();
+      return { title, body };
+    });
+    tabsEl.hidden = false;
+    tabsEl.innerHTML = noteSections
+      .map((s, i) => `<button class="ver-tab${i === 0 ? ' active' : ''}" data-i="${i}">${s.title}</button>`)
+      .join('');
+    noteSelect = (i) => {
+      tabsEl.querySelectorAll('.ver-tab').forEach((b, j) => b.classList.toggle('active', j === i));
+      notesEl.hidden = false;
+      notesEl.innerHTML = renderMarkdown(noteSections[i].body || `# ${noteSections[i].title}`);
+      notesEl.scrollTop = 0;
+    };
+    noteSelect(0);
+    return;
+  }
+  notesEl.hidden = false;
+  notesEl.innerHTML = renderMarkdown(notes);
+}
+
+$('#updateVerTabs')?.addEventListener('click', (e) => {
+  const t = e.target.closest('.ver-tab');
+  if (t && noteSelect) noteSelect(Number(t.dataset.i));
+});
+
 function setUpdateState(state, d = {}) {
   const mask = $('#updateMask');
   mask.hidden = false;
@@ -174,6 +217,8 @@ function setUpdateState(state, d = {}) {
   $('#updateSources').hidden = true;
   const notesEl = $('#updateNotes');
   if (notesEl) notesEl.hidden = true;
+  const tabsEl0 = $('#updateVerTabs');
+  if (tabsEl0) { tabsEl0.hidden = true; tabsEl0.innerHTML = ''; noteSelect = null; }
   $('#updateActions').innerHTML = '';
 
   if (state === 'checking') {
@@ -183,28 +228,16 @@ function setUpdateState(state, d = {}) {
   }
   if (state === 'latest') {
     $('#updateTitle').textContent = '已是最新版本';
-    $('#updateDesc').textContent = `当前版本 v${d.version || ''}，以下为最近更新内容`;
-    const notesEl = $('#updateNotes');
-    if (d.notes) {
-      notesEl.hidden = false;
-      notesEl.innerHTML = renderMarkdown(d.notes);
-    } else {
-      notesEl.hidden = true;
-    }
+    $('#updateDesc').textContent = `当前版本 v${d.version || ''}，可切换版本查看更新内容`;
+    showUpdateNotes(d.notes);
     $('#updateActions').innerHTML = '<button class="btn-sm primary" data-act="closeUpdate">完成</button>';
     return;
   }
   if (state === 'available') {
     $('#updateTitle').textContent = `发现新版本 v${d.version || ''}`;
     $('#updateDesc').textContent = '选择下载源后开始更新，下载完成将自动重启安装';
-    // 更新内容（release notes）
-    const notesEl = $('#updateNotes');
-    if (d.notes) {
-      notesEl.hidden = false;
-      notesEl.innerHTML = renderMarkdown(d.notes);
-    } else {
-      notesEl.hidden = true;
-    }
+    // 更新内容（release notes，按版本可切换查看）
+    showUpdateNotes(d.notes);
     const sources = d.sources || [];
     if (sources.length) {
       $('#updateSources').hidden = false;
@@ -1358,6 +1391,8 @@ function renderRecords(game) {
   if (!acc) return;
 
   const pad = padMap(acc);
+  // 5★ 出金时实际花了多少抽（1~保底），用于列表里 5★ 行的展示，替代清零的 0
+  const pity = pityMap(acc);
   const poolKey = viewMode[game];
   const { rank, type, q } = recFilter[game];
   const filtered = acc.records
@@ -1405,11 +1440,11 @@ function renderRecords(game) {
     const pool = poolOf(game, r.pool);
     return `<tr>
       <td class="cell-time">${r.time}</td>
-      <td class="cell-name">${r.name}</td>
+      <td class="cell-name r${r.rank}">${r.name}</td>
       <td>${stars(r.rank)}</td>
       <td>${r.type}</td>
       <td>${pool ? pool.label : r.pool}</td>
-      <td class="cell-pity${r.rank === 5 ? ' gold' : ''}">${pad.get(r.id) ?? '·'}</td>
+      <td class="cell-pity${r.rank === 5 ? ' gold' : ''}">${r.rank === 5 ? (pity.get(r.id) ?? '·') : (pad.get(r.id) ?? '·')}</td>
     </tr>`;
   }).join('');
 
@@ -1703,6 +1738,8 @@ $('#accountList').addEventListener('click', async (e) => {
     renderAccounts();
     if (game === 'hsr') renderHsrTeam();
     toast(`已切换到账号 ${uid}`);
+    // 切换账号后按该账号最后保存的链接更新一次（无保存链接则跳过，不读缓存避免带去别的账号）
+    if (await api.savedLink?.(game, uid)) fetchOnline(game, undefined, undefined, undefined, 'auto', 'saved');
   } else if (del) {
     const [game, uid] = del.dataset.del.split(':');
     // 更新进行中删除会被本次更新的合并结果重新写回，等更新结束再删
@@ -1897,18 +1934,18 @@ async function importData(game) {
 // 由 poolMap 反推：内部卡池 key → 原始 gacha_type（取每个 key 的首个 code）
 let API_KEY_OF = {};
 
-// 各账号各卡池本地最新记录 id（用于在线增量更新；按原始 gacha_type 分组，原神 301/400 分开记）
-function knownLatest(game) {
-  const keyOf = API_KEY_OF[game];
+// 各账号已存记录的 id 集合（用于在线增量更新）：
+// 主进程拉取时遇到任意已存 id 即停止翻页，避免同一接口返回多个 gacha_type
+// （如原神 301 接口同时返回 301/400）时，把已存记录误计为「新增」。
+function knownIdSet(game) {
   const map = {};
   accountsOf(game).forEach((acc) => {
-    const per = {};
+    const ids = [];
     acc.records.forEach((r) => {
-      const k = r.gt || keyOf[r.pool];
-      if (!k || !/^\d+$/.test(r.id)) return; // 鸣潮等为合成 id，不参与增量
-      if (!per[k] || BigInt(r.id) > BigInt(per[k])) per[k] = r.id;
+      if (!r.id || !/^\d+$/.test(r.id)) return; // 鸣潮等为合成 id，不参与增量
+      ids.push(String(r.id));
     });
-    map[acc.uid] = per;
+    map[acc.uid] = ids;
   });
   return map;
 }
@@ -1928,13 +1965,13 @@ function knownWuwaKeys() {
   return map;
 }
 
-// 在线获取（读取游戏缓存链接，增量拉取；link 为空时自动读取缓存）
+// 在线获取（增量拉取；link 为空时默认读游戏缓存最后链接，prefer='saved'（切换账号后）只用当前账号保存的链接）
 const FETCH_API = {
-  genshin: { call: (k, link) => api.fetchGenshin(k, link), on: (cb) => api.onFetchProgress(cb) },
-  hsr: { call: (k, link) => api.fetchHsr(k, link), on: (cb) => api.onHsrProgress(cb) },
-  zzz: { call: (k, link) => api.fetchZzz(k, link), on: (cb) => api.onZzzProgress(cb) },
-  // 鸣潮无官方 id，传已有记录指纹做增量；其余游戏传 knownLatest 用官方 id 做增量
-  wuwa: { call: (k, link, priority) => api.fetchWuwa(knownWuwaKeys(), link, priority !== 'auto'), on: (cb) => api.onWuwaProgress(cb) },
+  genshin: { call: (k, link, priority, prefer) => api.fetchGenshin(k, link, activeOf('genshin')?.uid || '', prefer), on: (cb) => api.onFetchProgress(cb) },
+  hsr: { call: (k, link, priority, prefer) => api.fetchHsr(k, link, activeOf('hsr')?.uid || '', prefer), on: (cb) => api.onHsrProgress(cb) },
+  zzz: { call: (k, link, priority, prefer) => api.fetchZzz(k, link, activeOf('zzz')?.uid || '', prefer), on: (cb) => api.onZzzProgress(cb) },
+  // 鸣潮无官方 id，传已有记录指纹做增量；其余游戏传 knownIdSet（已存 id 集合）做增量
+  wuwa: { call: (k, link, priority, prefer) => api.fetchWuwa(knownWuwaKeys(), link, priority !== 'auto', activeOf('wuwa')?.uid || '', prefer), on: (cb) => api.onWuwaProgress(cb) },
 };
 // 更新优先级：链接 > 手动 > 自动；更高优先级会强制打断正在进行的低优先级更新
 const FETCH_PRIORITY = { auto: 1, manual: 2, link: 3 };
@@ -1943,7 +1980,7 @@ const FETCH_DATA_TIMEOUT = 3000;
 const FETCH_TIMEOUT = Symbol('fetchTimeout');
 const activeFetch = {}; // game -> { rank, superseded, off }
 
-async function fetchOnline(game, link, onProgress, onStage, priority = 'auto') {
+async function fetchOnline(game, link, onProgress, onStage, priority = 'auto', prefer = 'cache') {
   const rank = FETCH_PRIORITY[priority] || FETCH_PRIORITY.auto;
   const prev = activeFetch[game];
   if (prev && prev.rank >= rank) return { ok: false, error: '该游戏正在更新' };
@@ -1969,7 +2006,7 @@ async function fetchOnline(game, link, onProgress, onStage, priority = 'auto') {
   const btn = $('[data-act="update"]', view);
   const hint = $('[data-role="abHint"]', view);
   if (btn) btn.disabled = priority !== 'auto'; // 自动更新期间保留手动按钮，便于手动优先打断
-  if (hint) hint.textContent = link ? '正在通过链接读取…' : '正在读取游戏缓存…';
+  if (hint) hint.textContent = link ? '正在通过链接读取…' : prefer === 'saved' ? '正在读取账号保存的链接…' : '正在读取游戏缓存…';
   let timeoutId = null, timedOut = false, armTimeout = () => {};
   // 3 秒无数据判定超时；主进程查找目录期间暂停计时，查找结束后重新计时
   const timeoutPromise = new Promise((resolve) => {
@@ -2013,7 +2050,7 @@ async function fetchOnline(game, link, onProgress, onStage, priority = 'auto') {
     if (onProgress) onProgress(p);
   });
   try {
-    const res = await Promise.race([fetchApi.call(knownLatest(game), link, priority), timeoutPromise]);
+    const res = await Promise.race([fetchApi.call(knownIdSet(game), link, priority, prefer), timeoutPromise]);
     if (res === FETCH_TIMEOUT) {
       req.off?.();
       // 已被打断的旧请求即使计时器后触发，也不能改动新请求的按钮、提示与更新状态
@@ -2341,6 +2378,8 @@ $('#acctSelectMask').addEventListener('click', async (e) => {
   renderOverview();
   // 切换崩铁账号后同步刷新配队页
   if (game === 'hsr') renderHsrTeam();
+  // 切换账号后按该账号最后保存的链接更新一次（无保存链接则跳过）
+  if (await api.savedLink?.(game, uid)) fetchOnline(game, undefined, undefined, undefined, 'auto', 'saved');
 });
 
 // ---------- 操作按钮 ----------

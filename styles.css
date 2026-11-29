@@ -907,6 +907,9 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round
 .rec-table tbody tr:hover { background: var(--card-2); }
 .rec-table .cell-time { color: var(--muted); font-variant-numeric: tabular-nums; }
 .rec-table .cell-name { font-weight: 600; }
+.rec-table .cell-name.r5 { color: var(--r5); }
+.rec-table .cell-name.r4 { color: var(--r4); }
+.rec-table .cell-name.r3 { color: var(--r3); }
 .stars { letter-spacing: 1px; font-size: 12px; }
 .stars.s5 { color: var(--r5); }
 .stars.s4 { color: var(--r4); }
@@ -1202,6 +1205,25 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round
 .update-notes strong { color: var(--accent); }
 .update-notes code { background: var(--card-2); padding: 1px 6px; border-radius: 4px; font-size: 12.5px; }
 .update-notes hr { border: none; border-top: 1px solid var(--line); margin: 10px 0; }
+.update-ver-tabs { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 16px; }
+.update-ver-tabs[hidden] { display: none; }
+.ver-tab {
+  padding: 4px 12px;
+  font-size: 11.5px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+.ver-tab:hover { border-color: var(--accent); color: var(--text); }
+.ver-tab.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 500;
+}
 .update-sources[hidden] { display: none; }
 .update-source { position: relative; }
 .update-source input { position: absolute; opacity: 0; pointer-events: none; }
