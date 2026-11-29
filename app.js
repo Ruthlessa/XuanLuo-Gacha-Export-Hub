@@ -166,6 +166,49 @@ function renderMarkdown(src) {
   return out;
 }
 
+// ---------- 更新公告：按版本分块，可切换查看 ----------
+let noteSections = [];
+let noteSelect = null;
+
+function showUpdateNotes(notes) {
+  const notesEl = $('#updateNotes');
+  const tabsEl = $('#updateVerTabs');
+  noteSections = [];
+  noteSelect = null;
+  if (tabsEl) { tabsEl.hidden = true; tabsEl.innerHTML = ''; }
+  if (!notes || !notesEl) { if (notesEl) notesEl.hidden = true; return; }
+  // 按顶层「# vX.Y.Z 更新公告」标题拆分；「## 小节」保留在正文内
+  const parts = String(notes).split(/^(?=# )/m).filter((s) => /^# /.test(s));
+  if (parts.length > 1) {
+    noteSections = parts.map((s) => {
+      const nl = s.indexOf('\n');
+      const head = nl < 0 ? s : s.slice(0, nl);
+      const title = (head.match(/v?\d+(?:\.\d+)+/) || [head.replace(/^#\s*/, '')])[0];
+      const body = nl < 0 ? '' : s.slice(nl + 1).replace(/^\s*---\s*$/gm, '').trim();
+      return { title, body };
+    });
+    tabsEl.hidden = false;
+    tabsEl.innerHTML = noteSections
+      .map((s, i) => `<button class="ver-tab${i === 0 ? ' active' : ''}" data-i="${i}">${s.title}</button>`)
+      .join('');
+    noteSelect = (i) => {
+      tabsEl.querySelectorAll('.ver-tab').forEach((b, j) => b.classList.toggle('active', j === i));
+      notesEl.hidden = false;
+      notesEl.innerHTML = renderMarkdown(noteSections[i].body || `# ${noteSections[i].title}`);
+      notesEl.scrollTop = 0;
+    };
+    noteSelect(0);
+    return;
+  }
+  notesEl.hidden = false;
+  notesEl.innerHTML = renderMarkdown(notes);
+}
+
+$('#updateVerTabs')?.addEventListener('click', (e) => {
+  const t = e.target.closest('.ver-tab');
+  if (t && noteSelect) noteSelect(Number(t.dataset.i));
+});
+
 function setUpdateState(state, d = {}) {
   const mask = $('#updateMask');
   mask.hidden = false;
@@ -174,6 +217,8 @@ function setUpdateState(state, d = {}) {
   $('#updateSources').hidden = true;
   const notesEl = $('#updateNotes');
   if (notesEl) notesEl.hidden = true;
+  const tabsEl0 = $('#updateVerTabs');
+  if (tabsEl0) { tabsEl0.hidden = true; tabsEl0.innerHTML = ''; noteSelect = null; }
   $('#updateActions').innerHTML = '';
 
   if (state === 'checking') {
@@ -183,28 +228,16 @@ function setUpdateState(state, d = {}) {
   }
   if (state === 'latest') {
     $('#updateTitle').textContent = '已是最新版本';
-    $('#updateDesc').textContent = `当前版本 v${d.version || ''}，以下为最近更新内容`;
-    const notesEl = $('#updateNotes');
-    if (d.notes) {
-      notesEl.hidden = false;
-      notesEl.innerHTML = renderMarkdown(d.notes);
-    } else {
-      notesEl.hidden = true;
-    }
+    $('#updateDesc').textContent = `当前版本 v${d.version || ''}，可切换版本查看更新内容`;
+    showUpdateNotes(d.notes);
     $('#updateActions').innerHTML = '<button class="btn-sm primary" data-act="closeUpdate">完成</button>';
     return;
   }
   if (state === 'available') {
     $('#updateTitle').textContent = `发现新版本 v${d.version || ''}`;
     $('#updateDesc').textContent = '选择下载源后开始更新，下载完成将自动重启安装';
-    // 更新内容（release notes）
-    const notesEl = $('#updateNotes');
-    if (d.notes) {
-      notesEl.hidden = false;
-      notesEl.innerHTML = renderMarkdown(d.notes);
-    } else {
-      notesEl.hidden = true;
-    }
+    // 更新内容（release notes，按版本可切换查看）
+    showUpdateNotes(d.notes);
     const sources = d.sources || [];
     if (sources.length) {
       $('#updateSources').hidden = false;
